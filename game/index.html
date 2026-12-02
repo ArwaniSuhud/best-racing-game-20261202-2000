@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Senja Circuit — balapan 3 lap</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #10151b; height: 100%; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  #wrap { position: relative; width: 1280px; max-width: 100vw; }
+  canvas { display: block; width: 100%; height: auto; background: #3f9e4d; cursor: pointer; }
+  #note { color: #c8d2dc; font-size: 14px; min-height: 20px; text-align: center; padding: 6px 0 0; }
+  #selftest { color: #ffd23e; font-size: 13px; min-height: 18px; text-align: center; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="720"></canvas>
+  <div id="note">Senja Circuit — ↑ gas, ↓ rem, ← → belok, Enter mulai, R ulangi, P jeda, M suara</div>
+  <div id="selftest"></div>
+</div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
