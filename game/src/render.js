@@ -1,26 +1,277 @@
-// Everything on screen: the track, the cars, the particles and the HUD. The camera
-// follows the player with the world pointing north, so the circuit is recognisable in
-// a single screenshot. Buttons are drawn here and their hit boxes are returned for
-// the mouse handler in main.js.
-import { CAR, TRACK, VIEW } from './config.js';
-import { PHASE_COUNTDOWN, PHASE_FINISHED, PHASE_RACE, PHASE_TITLE } from './race.js';
+// Senja Circuit rendering: a camera that follows your car, the dusk-lit track
+// with its kerbs and boost pads, the four numbered cars, and a HUD that stays
+// readable when the screenshot is shrunk — lap, position, speed, timer, minimap.
+import { BOOST_PADS, CAR, HALF_WIDTH, LAPS, PALETTE, VIEW, WORLD } from './config.js';
+import { placeOf, positions } from './race.js';
+import { mulberry32, range } from './random.js';
+import { wrapIndex } from './track.js';
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_FINISH = 'finish';
-
-const GRASS_A = '#3f9e4d';
-const GRASS_B = '#358740';
-const ASPHALT = '#3a3f47';
-const ASPHALT_EDGE = '#2c3038';
-const KERB_RED = '#e23b3b';
-const KERB_WHITE = '#f4f4f4';
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
 
 function fmtTime(t) {
-  if (t === null || t === undefined || !Number.isFinite(t)) return '--:--.---';
+  if (t === null || t === undefined || !Number.isFinite(t)) return '--:--.--';
   const m = Math.floor(t / 60);
   const s = t - m * 60;
-  return `${String(m).padStart(2, '0')}:${s.toFixed(3).padStart(6, '0')}`;
+  return `${m}:${s.toFixed(2).padStart(5, '0')}`;
+}
+
+function ordinal(n) {
+  return n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`;
+}
+
+// The camera eases toward the player and never shows outside the world.
+export function createCamera() {
+  return { x: WORLD.width / 2, y: WORLD.height / 2 };
+}
+
+// Jump the camera straight onto the player: staged screenshots get one frame,
+// so there is no time for the ease to converge.
+export function snapCamera(camera, race) {
+  const target = cameraTarget(race);
+  camera.x = target.x;
+  camera.y = target.y;
+}
+
+function cameraTarget(race) {
+  const p = race.cars[0];
+  return {
+    x: clamp(p.x, VIEW.width / 2, WORLD.width - VIEW.width / 2),
+    y: clamp(p.y, VIEW.height / 2, WORLD.height - VIEW.height / 2),
+  };
+}
+
+export function drawRace(ctx, race, camera, dt) {
+  const target = cameraTarget(race);
+  camera.x += (target.x - camera.x) * Math.min(1, dt * 6);
+  camera.y += (target.y - camera.y) * Math.min(1, dt * 6);
+  const ox = VIEW.width / 2 - camera.x;
+  const oy = VIEW.height / 2 - camera.y;
+
+  drawGrass(ctx, race.seed);
+  ctx.save();
+  ctx.translate(ox, oy);
+  drawTrack(ctx, race);
+  drawScenery(ctx, race);
+  drawBoostPads(ctx, race);
+  drawStartLine(ctx, race);
+  for (const car of race.cars) drawCar(ctx, car);
+  ctx.restore();
+
+  drawHud(ctx, race);
+  drawOverlays(ctx, race);
+}
+
+function drawGrass(ctx, seed) {
+  const g = ctx.createLinearGradient(0, 0, 0, VIEW.height);
+  g.addColorStop(0, '#8a6a3f');
+  g.addColorStop(0.45, PALETTE.grassLight);
+  g.addColorStop(1, PALETTE.grassDark);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  // Soft dusk patches so the grass is not one flat colour.
+  const rng = mulberry32(seed * 31 + 7);
+  ctx.globalAlpha = 0.12;
+  for (let i = 0; i < 26; i += 1) {
+    ctx.fillStyle = i % 2 ? '#5d8a38' : '#a8894e';
+    ctx.beginPath();
+    ctx.ellipse(range(rng, 0, VIEW.width), range(rng, 0, VIEW.height), range(rng, 50, 130), range(rng, 30, 80), 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function trackPath(ctx, race) {
+  const pts = race.track.points;
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.closePath();
+}
+
+function drawTrack(ctx, race) {
+  // Asphalt ribbon, then a darker rim, then red-white kerb blocks on both
+  // edges and a dashed centre line down the middle.
+  trackPath(ctx, race);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = PALETTE.asphaltEdge;
+  ctx.lineWidth = HALF_WIDTH * 2 + 14;
+  ctx.stroke();
+  ctx.strokeStyle = PALETTE.asphalt;
+  ctx.lineWidth = HALF_WIDTH * 2;
+  ctx.stroke();
+
+  const pts = race.track.points;
+  for (let i = 0; i < pts.length; i += 4) {
+    const s = pts[i];
+    for (const side of [-1, 1]) {
+      const nx = -Math.sin(s.angle) * side;
+      const ny = Math.cos(s.angle) * side;
+      ctx.fillStyle = (Math.floor(i / 4) % 2 === 0) ? PALETTE.kerbRed : PALETTE.kerbWhite;
+      ctx.save();
+      ctx.translate(s.x + nx * (HALF_WIDTH + 2), s.y + ny * (HALF_WIDTH + 2));
+      ctx.rotate(s.angle);
+      ctx.fillRect(-7, -7, 14, 14);
+      ctx.restore();
+    }
+  }
+
+  trackPath(ctx, race);
+  ctx.strokeStyle = PALETTE.line;
+  ctx.globalAlpha = 0.45;
+  ctx.lineWidth = 4;
+  ctx.setLineDash([26, 36]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.globalAlpha = 1;
+}
+
+function drawScenery(ctx, race) {
+  const { trees, tyres, stands } = race.scenery;
+  for (const t of trees) {
+    ctx.fillStyle = '#2c4a22';
+    ctx.beginPath();
+    ctx.arc(t.x + 4, t.y + 5, t.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = ['#3f6b2f', '#4a7a35', '#356b2a'][t.hue];
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255, 220, 130, 0.25)';
+    ctx.beginPath();
+    ctx.arc(t.x - t.r * 0.3, t.y - t.r * 0.3, t.r * 0.45, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (const t of tyres) {
+    ctx.fillStyle = '#1d1d22';
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#3a3a42';
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, t.r * 0.55, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (const s of stands) {
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    // Keep the name readable: stands on a leftward stretch are flipped.
+    const rot = Math.cos(s.angle) < 0 ? s.angle + Math.PI : s.angle;
+    ctx.rotate(rot);
+    ctx.fillStyle = '#5a4632';
+    ctx.fillRect(-s.w / 2, -s.h / 2, s.w, s.h);
+    ctx.fillStyle = '#7a5c40';
+    for (let r = 0; r < 3; r += 1) {
+      ctx.fillRect(-s.w / 2 + 6, -s.h / 2 + 6 + r * 15, s.w - 12, 10);
+    }
+    ctx.fillStyle = '#ffb03a';
+    ctx.font = 'bold 13px Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('SENJA GRANDSTAND', 0, -s.h / 2 - 8);
+    ctx.restore();
+  }
+}
+
+// Cyan boost strips across the ribbon, with chevrons pointing the way.
+function drawBoostPads(ctx, race) {
+  for (const pad of BOOST_PADS) {
+    const c = race.track.points[wrapIndex(pad.sample, race.track.count)];
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.rotate(c.angle);
+    ctx.fillStyle = 'rgba(39, 224, 255, 0.34)';
+    ctx.fillRect(-pad.length / 2, -HALF_WIDTH + 6, pad.length, HALF_WIDTH * 2 - 12);
+    ctx.strokeStyle = PALETTE.boost;
+    ctx.lineWidth = 3;
+    ctx.strokeRect(-pad.length / 2, -HALF_WIDTH + 6, pad.length, HALF_WIDTH * 2 - 12);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    for (let k = -1; k <= 1; k += 1) {
+      const cx = k * 26;
+      ctx.beginPath();
+      ctx.moveTo(cx - 10, -26);
+      ctx.lineTo(cx + 8, 0);
+      ctx.lineTo(cx - 10, 26);
+      ctx.lineTo(cx + 2, 0);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+function drawStartLine(ctx, race) {
+  const s = race.track.points[0];
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.rotate(s.angle);
+  const rows = 2;
+  const cols = 8;
+  const cw = (HALF_WIDTH * 2) / cols;
+  const ch = 13;
+  for (let r = 0; r < rows; r += 1) {
+    for (let c = 0; c < cols; c += 1) {
+      ctx.fillStyle = (r + c) % 2 === 0 ? '#111111' : '#f5f2e8';
+      ctx.fillRect(-ch + r * ch, -HALF_WIDTH + c * cw, ch, cw);
+    }
+  }
+  ctx.restore();
+}
+
+function drawCar(ctx, car) {
+  ctx.save();
+  ctx.translate(car.x, car.y);
+  ctx.rotate(car.angle);
+  // Boost flame behind the car.
+  if (car.boostT > 0) {
+    ctx.fillStyle = 'rgba(39, 224, 255, 0.85)';
+    ctx.beginPath();
+    ctx.moveTo(-CAR.length / 2, -9);
+    ctx.lineTo(-CAR.length / 2 - 26 - Math.random() * 10, 0);
+    ctx.lineTo(-CAR.length / 2, 9);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Body: rounded rectangle with a darker outline, nose to the right.
+  ctx.fillStyle = car.driver.dark;
+  roundRect(ctx, -CAR.length / 2 - 2, -CAR.width / 2 - 2, CAR.length + 4, CAR.width + 4, 9);
+  ctx.fill();
+  ctx.fillStyle = car.driver.color;
+  roundRect(ctx, -CAR.length / 2, -CAR.width / 2, CAR.length, CAR.width, 8);
+  ctx.fill();
+  // Windshield, roof number and rear wing.
+  ctx.fillStyle = 'rgba(20, 30, 50, 0.85)';
+  roundRect(ctx, 2, -CAR.width / 2 + 4, 12, CAR.width - 8, 4);
+  ctx.fill();
+  ctx.fillStyle = car.driver.dark;
+  ctx.fillRect(-CAR.length / 2 - 1, -CAR.width / 2 - 3, 7, CAR.width + 6);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 15px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(String(car.driver.number), -4, 0);
+  // Headlights.
+  ctx.fillStyle = '#fff6c8';
+  ctx.beginPath();
+  ctx.arc(CAR.length / 2 - 2, -7, 2.4, 0, Math.PI * 2);
+  ctx.arc(CAR.length / 2 - 2, 7, 2.4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Your car gets a floating marker so it is easy to find in a pack.
+  if (car.driver.player) {
+    ctx.save();
+    ctx.translate(car.x, car.y - 34);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(0, 10);
+    ctx.lineTo(-8, -2);
+    ctx.lineTo(8, -2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
 }
 
 function roundRect(ctx, x, y, w, h, r) {
@@ -33,444 +284,251 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function drawCar(ctx, car) {
-  ctx.save();
-  ctx.translate(car.x, car.y);
-  ctx.rotate(car.angle);
-  ctx.shadowColor = 'rgba(0,0,0,0.45)';
-  ctx.shadowBlur = 10;
-  ctx.shadowOffsetY = 4;
-  roundRect(ctx, -CAR.length / 2, -CAR.width / 2, CAR.length, CAR.width, 7);
-  ctx.fillStyle = car.driver.color;
+function panel(ctx, x, y, w, h) {
+  ctx.fillStyle = PALETTE.hudBg;
+  ctx.strokeStyle = PALETTE.hudLine;
+  ctx.lineWidth = 1;
+  roundRect(ctx, x, y, w, h, 10);
   ctx.fill();
-  ctx.shadowColor = 'transparent';
-  ctx.shadowBlur = 0;
-  ctx.shadowOffsetY = 0;
-  // Nose, cockpit, rear wing and racing number.
-  ctx.fillStyle = car.driver.dark;
-  roundRect(ctx, CAR.length / 2 - 12, -CAR.width / 2 + 2, 10, CAR.width - 4, 3);
-  ctx.fill();
-  roundRect(ctx, -CAR.length / 2 + 2, -CAR.width / 2 + 2, 8, CAR.width - 4, 3);
-  ctx.fill();
-  ctx.fillStyle = '#101418';
-  roundRect(ctx, -6, -9, 16, 18, 5);
-  ctx.fill();
-  ctx.fillStyle = 'rgba(255,255,255,0.85)';
-  ctx.font = 'bold 13px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(String(car.driver.number), 2, 0.5);
-  // Wheels.
-  ctx.fillStyle = '#0c0e11';
-  for (const [wx, wy] of [[-14, -13], [12, -13], [-14, 13], [12, 13]]) {
-    roundRect(ctx, wx - 5, wy - 3, 10, 6, 2);
-    ctx.fill();
-  }
-  if (car.boosting) {
-    ctx.fillStyle = 'rgba(64,224,255,0.75)';
-    ctx.beginPath();
-    ctx.moveTo(-CAR.length / 2 - 4, -8);
-    ctx.lineTo(-CAR.length / 2 - 22, 0);
-    ctx.lineTo(-CAR.length / 2 - 4, 8);
-    ctx.closePath();
-    ctx.fill();
-  }
-  ctx.restore();
+  ctx.stroke();
 }
 
-export function createRenderer(canvas) {
-  const ctx = canvas.getContext('2d');
-  const buttons = [];
-  let camX = 0;
-  let camY = 0;
-  let zoom = 0.92;
+function drawHud(ctx, race) {
+  const player = race.cars[0];
+  const place = placeOf(race, player);
+  const speedKmh = Math.round(Math.abs(player.speed) * 0.45);
 
-  function drawTrack(race) {
-    const { track } = race.state;
-    const { pts, count } = track;
-    // Grass with a mown checkerboard, faint enough to stay quiet behind the race.
-    ctx.fillStyle = GRASS_A;
-    ctx.fillRect(camX - VIEW.width / 2 / zoom - 80, camY - VIEW.height / 2 / zoom - 80, VIEW.width / zoom + 160, VIEW.height / zoom + 160);
-    ctx.fillStyle = GRASS_B;
-    const cell = 260;
-    const x0 = Math.floor((camX - VIEW.width / 2 / zoom) / cell) * cell;
-    const y0 = Math.floor((camY - VIEW.height / 2 / zoom) / cell) * cell;
-    for (let x = x0; x < camX + VIEW.width / 2 / zoom + cell; x += cell) {
-      for (let y = y0; y < camY + VIEW.height / 2 / zoom + cell; y += cell) {
-        if (((x / cell + y / cell) % 2 + 2) % 2 === 0) ctx.fillRect(x, y, cell, cell);
-      }
-    }
-    // Grandstands.
-    for (const s of track.stands) {
-      ctx.save();
-      ctx.translate(s.x, s.y);
-      ctx.rotate(s.angle);
-      ctx.fillStyle = '#8a6d3b';
-      roundRect(ctx, -150, -34, 300, 68, 8);
-      ctx.fill();
-      ctx.fillStyle = '#f2ead8';
-      for (let r = 0; r < 3; r += 1) ctx.fillRect(-140, -26 + r * 20, 280, 10);
-      ctx.fillStyle = '#20242a';
-      ctx.font = 'bold 20px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('SENJA CIRCUIT', 0, 4);
-      ctx.restore();
-    }
-    // Tyre stacks and trees.
-    for (const s of track.stacks) {
-      ctx.fillStyle = '#14171c';
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#e8e8e8';
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, s.r * 0.45, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    for (const t of track.trees) {
-      ctx.fillStyle = t.shade < 0.5 ? '#1f6b2e' : '#2a7d38';
-      ctx.beginPath();
-      ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = 'rgba(255,255,255,0.18)';
-      ctx.beginPath();
-      ctx.arc(t.x - t.r * 0.3, t.y - t.r * 0.3, t.r * 0.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    // Asphalt ribbon, kerbs and centre dashes.
-    const path = () => {
-      ctx.beginPath();
-      ctx.moveTo(pts[0][0], pts[0][1]);
-      for (let i = 1; i < count; i += 1) ctx.lineTo(pts[i][0], pts[i][1]);
-      ctx.closePath();
-    };
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-    path();
-    ctx.strokeStyle = ASPHALT_EDGE;
-    ctx.lineWidth = (TRACK.halfWidth + 8) * 2;
-    ctx.stroke();
-    path();
-    ctx.strokeStyle = ASPHALT;
-    ctx.lineWidth = TRACK.halfWidth * 2;
-    ctx.stroke();
-    // Kerb dashes along both edges.
-    for (const side of [-1, 1]) {
-      for (let i = 0; i < count; i += 18) {
-        const p = pts[i];
-        const a = track.angle[i];
-        const nx = -Math.sin(a) * side;
-        const ny = Math.cos(a) * side;
-        ctx.fillStyle = (Math.floor(i / 18) % 2 === 0 ? KERB_RED : KERB_WHITE);
-        ctx.save();
-        ctx.translate(p[0] + nx * (TRACK.halfWidth + 2), p[1] + ny * (TRACK.halfWidth + 2));
-        ctx.rotate(a);
-        ctx.fillRect(-14, -7, 28, 14);
-        ctx.restore();
-      }
-    }
-    // Centre dashed line.
-    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
-    ctx.lineWidth = 4;
-    ctx.setLineDash([26, 34]);
-    path();
-    ctx.stroke();
-    ctx.setLineDash([]);
-    // Boost pads: cyan chevrons across the asphalt.
-    for (const b of track.boosts) {
-      for (let i = b.start; i !== (b.end + 1) % count; i = (i + 1) % count) {
-        if (i % 2 !== 0) continue;
-        const p = pts[i];
-        const a = track.angle[i];
-        ctx.save();
-        ctx.translate(p[0], p[1]);
-        ctx.rotate(a);
-        ctx.fillStyle = 'rgba(64,224,255,0.85)';
-        ctx.beginPath();
-        ctx.moveTo(-6, -TRACK.halfWidth + 12);
-        ctx.lineTo(10, 0);
-        ctx.lineTo(-6, TRACK.halfWidth - 12);
-        ctx.lineTo(2, 0);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-        if (i === b.end) break;
-      }
-    }
-    // Start/finish: a checkered band across the track at sample 0.
-    const p0 = pts[0];
-    const a0 = track.angle[0];
-    ctx.save();
-    ctx.translate(p0[0], p0[1]);
-    ctx.rotate(a0);
-    const cellW = 16;
-    const cellH = (TRACK.halfWidth * 2) / 6;
-    for (let r = 0; r < 6; r += 1) {
-      for (let c = 0; c < 2; c += 1) {
-        ctx.fillStyle = (r + c) % 2 === 0 ? '#111' : '#fff';
-        ctx.fillRect(c * cellW - cellW, -TRACK.halfWidth + r * cellH, cellW, cellH);
-      }
-    }
-    ctx.restore();
+  // Top-left: lap and position, big enough to read at a glance.
+  panel(ctx, 16, 14, 218, 108);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 34px Arial, sans-serif';
+  ctx.fillText(`LAP ${Math.min(player.lap, LAPS)}/${LAPS}`, 32, 54);
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = 'bold 26px Arial, sans-serif';
+  ctx.fillText(`${ordinal(place)}  ·  ${player.driver.name.toUpperCase()} #${player.driver.number}`, 32, 90);
+  ctx.font = '15px Arial, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fillText('SENJA CIRCUIT', 32, 110);
+
+  // Top-right: race timer and best lap.
+  panel(ctx, VIEW.width - 234, 14, 218, 108);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = 'bold 26px Arial, sans-serif';
+  ctx.fillText(fmtTime(race.time), VIEW.width - 32, 52);
+  ctx.font = '15px Arial, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fillText('TIME', VIEW.width - 32, 74);
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = 'bold 20px Arial, sans-serif';
+  ctx.fillText(`BEST ${fmtTime(player.bestLap)}`, VIEW.width - 32, 102);
+
+  // Bottom-right: speed, huge, with a bar.
+  panel(ctx, VIEW.width - 234, VIEW.height - 104, 218, 88);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = 'bold 52px Arial, sans-serif';
+  ctx.fillText(String(speedKmh), VIEW.width - 96, VIEW.height - 34);
+  ctx.font = 'bold 16px Arial, sans-serif';
+  ctx.fillStyle = PALETTE.accent;
+  ctx.fillText('km/h', VIEW.width - 32, VIEW.height - 34);
+  const ratio = clamp(Math.abs(player.speed) / CAR.boostMax, 0, 1);
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  ctx.fillRect(VIEW.width - 218, VIEW.height - 24, 186, 8);
+  ctx.fillStyle = player.boostT > 0 ? PALETTE.boost : PALETTE.accent;
+  ctx.fillRect(VIEW.width - 218, VIEW.height - 24, 186 * ratio, 8);
+
+  // Bottom-left: minimap with every car on it.
+  drawMinimap(ctx, race);
+
+  // Bottom-centre: quiet control hints while racing.
+  if (race.phase === 'racing') {
+    ctx.textAlign = 'center';
+    ctx.font = '13px Arial, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.fillText('↑ gas · ↓ brake · ← → steer · P pause · M mute', VIEW.width / 2, VIEW.height - 12);
   }
 
-  function drawSkids(race) {
-    ctx.strokeStyle = 'rgba(15,15,15,0.35)';
-    ctx.lineWidth = 5;
-    ctx.lineCap = 'round';
-    for (const s of race.state.skids) {
-      ctx.globalAlpha = Math.max(0, Math.min(1, s.life));
-      ctx.beginPath();
-      ctx.moveTo(s.x - Math.cos(s.angle) * 10, s.y - Math.sin(s.angle) * 10);
-      ctx.lineTo(s.x + Math.cos(s.angle) * 10, s.y + Math.sin(s.angle) * 10);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
+  // Flash warnings: wrong way and off track.
+  if (race.messageT > 0 && race.message) {
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 34px Arial, sans-serif';
+    ctx.fillStyle = race.message.includes('WRONG') ? '#ff5340' : '#ffd23a';
+    ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+    ctx.lineWidth = 6;
+    ctx.strokeText(race.message, VIEW.width / 2, 168);
+    ctx.fillText(race.message, VIEW.width / 2, 168);
   }
+}
 
-  function drawParticles(race) {
-    for (const p of race.state.particles) {
-      ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
-      ctx.fillStyle = p.color;
-      ctx.fillRect(p.x - 3, p.y - 3, 6, 6);
-    }
-    ctx.globalAlpha = 1;
-  }
-
-  function drawMinimap(race) {
-    const { track } = race.state;
-    const w = 190;
-    const h = 124;
-    const x = VIEW.width - w - 16;
-    const y = VIEW.height - h - 16;
-    ctx.save();
-    ctx.fillStyle = 'rgba(10,14,18,0.72)';
-    roundRect(ctx, x, y, w, h, 10);
-    ctx.fill();
-    const sx = (w - 16) / 2600;
-    const sy = (h - 16) / 1700;
-    ctx.strokeStyle = '#cfd6de';
-    ctx.lineWidth = 5;
-    ctx.lineJoin = 'round';
+function drawMinimap(ctx, race) {
+  const mw = 232;
+  const mh = 148;
+  const mx = 16;
+  const my = VIEW.height - mh - 16;
+  panel(ctx, mx, my, mw, mh);
+  const scale = Math.min((mw - 24) / WORLD.width, (mh - 24) / WORLD.height);
+  const ox = mx + 12 + (mw - 24 - WORLD.width * scale) / 2;
+  const oy = my + 12 + (mh - 24 - WORLD.height * scale) / 2;
+  const pts = race.track.points;
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 4;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(ox + pts[0].x * scale, oy + pts[0].y * scale);
+  for (let i = 1; i < pts.length; i += 1) ctx.lineTo(ox + pts[i].x * scale, oy + pts[i].y * scale);
+  ctx.closePath();
+  ctx.stroke();
+  // Start line tick on the minimap.
+  const s = pts[0];
+  ctx.strokeStyle = PALETTE.accent;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(ox + s.x * scale - 6, oy + s.y * scale);
+  ctx.lineTo(ox + s.x * scale + 6, oy + s.y * scale);
+  ctx.stroke();
+  for (const car of race.cars) {
+    ctx.fillStyle = car.driver.color;
     ctx.beginPath();
-    track.pts.forEach((p, i) => {
-      const px = x + 8 + p[0] * sx;
-      const py = y + 8 + p[1] * sy;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.closePath();
-    ctx.stroke();
-    for (const car of race.state.cars) {
-      const px = x + 8 + car.x * sx;
-      const py = y + 8 + car.y * sy;
-      ctx.fillStyle = car.driver.color;
-      ctx.beginPath();
-      ctx.arc(px, py, car.driver.human ? 6 : 4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 1.5;
+    ctx.arc(ox + car.x * scale, oy + car.y * scale, car.driver.player ? 6 : 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    if (car.driver.player) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
       ctx.stroke();
     }
-    ctx.restore();
   }
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 12px Arial, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.8)';
+  ctx.fillText('MAP', mx + 10, my + 16);
+}
 
-  function drawHud(race) {
-    const p = race.player();
-    const order = race.positions();
-    const place = order.indexOf(p) + 1;
-    const kmh = Math.round(Math.abs(p.speed) * 0.45);
-    ctx.save();
-    // Top-left: lap and position.
-    ctx.fillStyle = 'rgba(10,14,18,0.72)';
-    roundRect(ctx, 16, 14, 250, 92, 12);
+function drawOverlays(ctx, race) {
+  if (race.phase === 'title') drawTitle(ctx, race);
+  else if (race.phase === 'countdown') drawCountdown(ctx, race);
+  else if (race.phase === 'finished') drawResults(ctx, race);
+  if (race.paused && (race.phase === 'racing' || race.phase === 'countdown')) {
+    ctx.fillStyle = 'rgba(10, 8, 20, 0.55)';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = PALETTE.text;
+    ctx.font = 'bold 64px Arial, sans-serif';
+    ctx.fillText('PAUSED', VIEW.width / 2, VIEW.height / 2);
+    ctx.font = '20px Arial, sans-serif';
+    ctx.fillText('Press P to resume', VIEW.width / 2, VIEW.height / 2 + 44);
+  }
+}
+
+function drawTitle(ctx, race) {
+  ctx.fillStyle = 'rgba(16, 10, 32, 0.62)';
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 84px Arial, sans-serif';
+  ctx.fillText('SENJA CIRCUIT', VIEW.width / 2, 210);
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = 'bold 26px Arial, sans-serif';
+  ctx.fillText('A top-down sunset race · 3 laps · 4 drivers · boost pads', VIEW.width / 2, 258);
+  ctx.font = '19px Arial, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fillText('Beat Rani, Bimo and Sari around the golden-hour loop.', VIEW.width / 2, 296);
+  ctx.fillText('Stay on the asphalt — the grass is slow, and the kerbs bite.', VIEW.width / 2, 324);
+
+  const order = positions(race);
+  ctx.font = 'bold 18px Arial, sans-serif';
+  order.forEach((car, i) => {
+    const y = 380 + i * 30;
+    ctx.fillStyle = car.driver.color;
+    ctx.beginPath();
+    ctx.arc(VIEW.width / 2 - 130, y - 6, 9, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = '#fff';
+    ctx.fillStyle = PALETTE.text;
     ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = 'bold 30px system-ui, sans-serif';
-    ctx.fillText(`LAP ${Math.min(p.lap, TRACK.laps)}/${TRACK.laps}`, 30, 50);
-    ctx.font = 'bold 20px system-ui, sans-serif';
-    ctx.fillStyle = place === 1 ? '#ffd23e' : '#fff';
-    ctx.fillText(`${place}${['st', 'nd', 'rd', 'th'][Math.min(place, 4) - 1]}  •  ${p.driver.name}`, 30, 80);
-    ctx.font = '16px system-ui, sans-serif';
-    ctx.fillStyle = '#c8d2dc';
-    ctx.fillText(`Waktu ${fmtTime(race.state.time)}`, 30, 100 - 4);
-    // Top-right: speed.
-    ctx.fillStyle = 'rgba(10,14,18,0.72)';
-    roundRect(ctx, VIEW.width - 266, 14, 250, 92, 12);
-    ctx.fill();
+    ctx.fillText(`#${car.driver.number}  ${car.driver.name}`, VIEW.width / 2 - 112, y);
     ctx.textAlign = 'right';
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 44px system-ui, sans-serif';
-    ctx.fillText(String(kmh), VIEW.width - 76, 62);
-    ctx.font = 'bold 18px system-ui, sans-serif';
-    ctx.fillStyle = '#c8d2dc';
-    ctx.fillText('km/h', VIEW.width - 30, 62);
-    ctx.font = '16px system-ui, sans-serif';
-    ctx.fillText(`Best lap ${fmtTime(p.bestLap)}`, VIEW.width - 30, 90);
-    // Speed bar.
-    ctx.fillStyle = 'rgba(255,255,255,0.25)';
-    roundRect(ctx, VIEW.width - 250, 96, 218, 8, 4);
-    ctx.fill();
-    ctx.fillStyle = p.boosting ? '#40e0ff' : '#ff7a1a';
-    roundRect(ctx, VIEW.width - 250, 96, 218 * Math.min(1, Math.abs(p.speed) / CAR.boostMax), 8, 4);
-    ctx.fill();
-    // Warnings and messages.
-    ctx.textAlign = 'center';
-    if (p.wrongWay && race.state.phase === PHASE_RACE) {
-      ctx.fillStyle = '#ff4d4d';
-      ctx.font = 'bold 30px system-ui, sans-serif';
-      ctx.fillText('⚠ ARAH SALAH — PUTAR BALIK', VIEW.width / 2, 150);
-    }
-    if (race.state.messageTime > 0 && race.state.message) {
-      ctx.fillStyle = '#ffd23e';
-      ctx.font = 'bold 46px system-ui, sans-serif';
-      ctx.globalAlpha = Math.min(1, race.state.messageTime);
-      ctx.fillText(race.state.message, VIEW.width / 2, 210);
-      ctx.globalAlpha = 1;
-    }
-    if (p.offTrack && race.state.phase === PHASE_RACE) {
-      ctx.fillStyle = '#ffb84d';
-      ctx.font = 'bold 18px system-ui, sans-serif';
-      ctx.fillText('KELUAR TRACK — PELAN!', VIEW.width / 2, 180);
-    }
-    drawMinimap(race);
-    // Mute button (top centre-right, clickable).
-    buttons.length = 0;
-    buttons.push({ id: 'mute', x: VIEW.width - 300, y: 120, w: 30, h: 30 });
-    ctx.restore();
-  }
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText(car.driver.player ? 'YOU' : 'AI RIVAL', VIEW.width / 2 + 150, y);
+  });
 
-  function drawTitle(race) {
-    ctx.fillStyle = 'rgba(8,12,20,0.55)';
-    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#ffd23e';
-    ctx.font = 'bold 74px system-ui, sans-serif';
-    ctx.fillText('SENJA CIRCUIT', VIEW.width / 2, 190);
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 26px system-ui, sans-serif';
-    ctx.fillText('Balapan 3 lap • 4 mobil • Siapa tercepat saat senja?', VIEW.width / 2, 236);
-    ctx.font = '20px system-ui, sans-serif';
-    ctx.fillStyle = '#d7dee6';
-    ctx.fillText('↑ / W gas   •   ↓ / S rem   •   ← → / A D belok   •   R ulangi   •   M suara', VIEW.width / 2, 288);
-    ctx.fillText('Klik START atau tekan Enter. Lewati garis finis setelah 3 lap untuk menang.', VIEW.width / 2, 318);
-    buttons.length = 0;
-    const bw = 260;
-    const bh = 64;
-    const bx = VIEW.width / 2 - bw / 2;
-    const by = 380;
-    buttons.push({ id: 'start', x: bx, y: by, w: bw, h: bh });
-    ctx.fillStyle = '#ff7a1a';
-    roundRect(ctx, bx, by, bw, bh, 14);
-    ctx.fill();
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 30px system-ui, sans-serif';
-    ctx.fillText('▶  START RACE', VIEW.width / 2, by + 42);
-    ctx.font = '16px system-ui, sans-serif';
-    ctx.fillStyle = '#9fb0bf';
-    ctx.fillText('Sirkuit Senja • 3 lap • boost pad biru = ngebut', VIEW.width / 2, by + 108);
-  }
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 30px Arial, sans-serif';
+  const blink = Math.floor(performance.now() / 500) % 2 === 0;
+  if (blink) ctx.fillText('PRESS ENTER TO RACE', VIEW.width / 2, 560);
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.font = '16px Arial, sans-serif';
+  ctx.fillText('↑ / W gas · ↓ / S brake · ← → / A D steer · P pause · M mute · R restart', VIEW.width / 2, 606);
+}
 
-  function drawCountdown(race) {
-    const n = Math.ceil(race.state.countdown);
-    ctx.textAlign = 'center';
-    // Dark halo so the big number and hint read over any scenery behind them.
-    ctx.fillStyle = 'rgba(8,12,20,0.45)';
+function drawCountdown(ctx, race) {
+  const n = Math.ceil(race.countdownT);
+  const label = race.countdownT > 0.2 ? String(Math.max(1, n)) : 'GO!';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 150px Arial, sans-serif';
+  ctx.fillStyle = label === 'GO!' ? '#7dff5e' : PALETTE.accent;
+  ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+  ctx.lineWidth = 10;
+  ctx.strokeText(label, VIEW.width / 2, VIEW.height / 2 + 50);
+  ctx.fillText(label, VIEW.width / 2, VIEW.height / 2 + 50);
+  ctx.font = 'bold 26px Arial, sans-serif';
+  ctx.fillStyle = PALETTE.text;
+  ctx.fillText('GET READY', VIEW.width / 2, VIEW.height / 2 + 110);
+}
+
+function drawResults(ctx, race) {
+  ctx.fillStyle = 'rgba(16, 10, 32, 0.66)';
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 56px Arial, sans-serif';
+  ctx.fillText('RACE COMPLETE', VIEW.width / 2, 130);
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = '20px Arial, sans-serif';
+  const winner = race.results[0];
+  ctx.fillText(`${winner.name} #${winner.number} takes the win in ${fmtTime(winner.total)}`, VIEW.width / 2, 168);
+
+  const x = VIEW.width / 2 - 300;
+  const y0 = 210;
+  const rowH = 46;
+  const headH = 48;
+  panel(ctx, x, y0, 600, headH + rowH * 4 + 16);
+  ctx.font = 'bold 15px Arial, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.textAlign = 'left';
+  ctx.fillText('PLACE', x + 24, y0 + 30);
+  ctx.fillText('DRIVER', x + 110, y0 + 30);
+  ctx.textAlign = 'right';
+  ctx.fillText('TOTAL', x + 470, y0 + 30);
+  ctx.fillText('BEST LAP', x + 576, y0 + 30);
+  race.results.forEach((r, i) => {
+    const y = y0 + headH + 28 + i * rowH;
+    if (r.name === 'Kamu') {
+      ctx.fillStyle = 'rgba(255, 176, 58, 0.16)';
+      ctx.fillRect(x + 8, y - 26, 584, rowH - 6);
+    }
+    ctx.textAlign = 'left';
+    ctx.fillStyle = PALETTE.text;
+    ctx.font = 'bold 24px Arial, sans-serif';
+    ctx.fillText(ordinal(r.place), x + 24, y);
+    ctx.fillStyle = r.color;
     ctx.beginPath();
-    ctx.arc(VIEW.width / 2, VIEW.height / 2 - 40, 110, 0, Math.PI * 2);
+    ctx.arc(x + 96, y - 8, 10, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 120px system-ui, sans-serif';
-    ctx.fillText(n > 0 ? String(n) : 'GO!', VIEW.width / 2, VIEW.height / 2 - 40);
-    ctx.font = 'bold 24px system-ui, sans-serif';
-    ctx.fillStyle = '#ffd23e';
-    ctx.fillText('Siap-siap… injak gas saat GO!', VIEW.width / 2, VIEW.height / 2 + 10);
-  }
+    ctx.fillStyle = PALETTE.text;
+    ctx.font = 'bold 22px Arial, sans-serif';
+    ctx.fillText(`#${r.number} ${r.name}`, x + 118, y);
+    ctx.textAlign = 'right';
+    ctx.font = '22px Arial, sans-serif';
+    ctx.fillText(fmtTime(r.total), x + 470, y);
+    ctx.fillText(fmtTime(r.bestLap), x + 576, y);
+  });
 
-  function drawFinished(race) {
-    ctx.fillStyle = 'rgba(8,12,20,0.6)';
-    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#ffd23e';
-    ctx.font = 'bold 60px system-ui, sans-serif';
-    ctx.fillText('HASIL BALAPAN', VIEW.width / 2, 130);
-    const results = race.state.results || [];
-    results.forEach((r, i) => {
-      const y = 200 + i * 62;
-      ctx.fillStyle = i === 0 ? 'rgba(255,210,62,0.25)' : 'rgba(255,255,255,0.08)';
-      roundRect(ctx, VIEW.width / 2 - 330, y - 34, 660, 50, 10);
-      ctx.fill();
-      ctx.fillStyle = r.color;
-      ctx.beginPath();
-      ctx.arc(VIEW.width / 2 - 300, y - 9, 12, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#fff';
-      ctx.font = 'bold 24px system-ui, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.fillText(`${r.place}. ${r.name}`, VIEW.width / 2 - 278, y);
-      ctx.textAlign = 'right';
-      ctx.font = '20px system-ui, sans-serif';
-      ctx.fillText(`Total ${fmtTime(r.total)}   •   Best ${fmtTime(r.bestLap)}`, VIEW.width / 2 + 310, y);
-    });
-    buttons.length = 0;
-    const bw = 260;
-    const bh = 60;
-    const bx = VIEW.width / 2 - bw / 2;
-    const by = 480;
-    buttons.push({ id: 'restart', x: bx, y: by, w: bw, h: bh });
-    ctx.fillStyle = '#ff7a1a';
-    roundRect(ctx, bx, by, bw, bh, 14);
-    ctx.fill();
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 28px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('↻  BALAPAN LAGI', VIEW.width / 2, by + 39);
-    ctx.font = '16px system-ui, sans-serif';
-    // Pill behind the hint so it stays readable over the track behind it.
-    ctx.fillStyle = 'rgba(8,12,20,0.65)';
-    roundRect(ctx, VIEW.width / 2 - 70, by + 70, 140, 26, 13);
-    ctx.fill();
-    ctx.fillStyle = '#d7dee6';
-    ctx.fillText('atau tekan R', VIEW.width / 2, by + 88);
-  }
-
-  function render(race) {
-    const p = race.player();
-    const tx = p.x;
-    const ty = p.y;
-    camX += (tx - camX) * 0.12;
-    camY += (ty - camY) * 0.12;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, VIEW.width, VIEW.height);
-    ctx.save();
-    ctx.translate(VIEW.width / 2, VIEW.height / 2);
-    ctx.scale(zoom, zoom);
-    ctx.translate(-camX, -camY);
-    drawTrack(race);
-    drawSkids(race);
-    for (const car of [...race.state.cars].sort((a, b) => (a.driver.human ? 1 : 0) - (b.driver.human ? 1 : 0))) drawCar(ctx, car);
-    drawParticles(race);
-    ctx.restore();
-    if (race.state.phase === PHASE_TITLE) {
-      drawHud(race);
-      drawTitle(race);
-    } else if (race.state.phase === PHASE_COUNTDOWN) {
-      drawHud(race);
-      drawCountdown(race);
-    } else if (race.state.phase === PHASE_FINISHED) {
-      drawHud(race);
-      drawFinished(race);
-    } else {
-      drawHud(race);
-    }
-  }
-
-  function snapCamera(race) {
-    camX = race.player().x;
-    camY = race.player().y;
-  }
-
-  return { render, snapCamera, buttons, fmtTime };
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 26px Arial, sans-serif';
+  const blink = Math.floor(performance.now() / 500) % 2 === 0;
+  if (blink) ctx.fillText('PRESS R OR ENTER TO RACE AGAIN', VIEW.width / 2, y0 + headH + rowH * 4 + 58);
 }

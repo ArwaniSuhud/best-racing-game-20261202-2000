@@ -1,46 +1,53 @@
-// Keyboard and mouse input. Keys are the driving controls; the mouse clicks the
-// on-screen buttons (start, pause, restart, mute) drawn by the renderer.
-export function createInput() {
-  const keys = new Set();
-  const state = { throttle: false, brake: false, steer: 0, handbrake: false };
-  const clicks = [];
-  let onKey = null;
-  let onClick = null;
+// Keyboard and mouse for Senja Circuit: arrows/WASD to drive, Enter to start,
+// R to restart, P to pause, M to mute, click for the on-screen buttons.
+const GAME_KEYS = new Set([
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'KeyW', 'KeyA', 'KeyS', 'KeyD',
+  'Enter', 'KeyR', 'KeyP', 'KeyM', 'Space',
+]);
 
-  function keyDown(e) {
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
-    if (e.repeat) return;
-    keys.add(e.key.toLowerCase());
-    if (onKey) onKey(e.key.toLowerCase(), true);
-    sync();
-  }
-  function keyUp(e) {
-    keys.delete(e.key.toLowerCase());
-    if (onKey) onKey(e.key.toLowerCase(), false);
-    sync();
-  }
-  function sync() {
-    state.throttle = keys.has('arrowup') || keys.has('w');
-    state.brake = keys.has('arrowdown') || keys.has('s');
-    state.steer = (keys.has('arrowleft') || keys.has('a') ? -1 : 0) + (keys.has('arrowright') || keys.has('d') ? 1 : 0);
-    state.handbrake = keys.has(' ');
-  }
-  function pointerDown(e) {
-    const rect = e.target.getBoundingClientRect();
-    const x = (e.clientX - rect.left) * (e.target.width / rect.width);
-    const y = (e.clientY - rect.top) * (e.target.height / rect.height);
-    clicks.push({ x, y });
-    if (onClick) onClick(x, y);
-  }
-  function attach(canvas) {
-    window.addEventListener('keydown', keyDown);
-    window.addEventListener('keyup', keyUp);
-    canvas.addEventListener('pointerdown', pointerDown);
-  }
-  function detach(canvas) {
-    window.removeEventListener('keydown', keyDown);
-    window.removeEventListener('keyup', keyUp);
-    canvas.removeEventListener('pointerdown', pointerDown);
-  }
-  return { state, clicks, attach, detach, set onKey(fn) { onKey = fn; }, set onClick(fn) { onClick = fn; } };
+export function createInput(canvas) {
+  const keys = new Set();
+  const pressed = new Set();
+  const input = {
+    keys,
+    pressed,
+    mouse: { x: 0, y: 0, clicked: false },
+    attach() {
+      window.addEventListener('keydown', (e) => {
+        if (GAME_KEYS.has(e.code)) e.preventDefault();
+        if (!e.repeat) pressed.add(e.code);
+        keys.add(e.code);
+      });
+      window.addEventListener('keyup', (e) => keys.delete(e.code));
+      window.addEventListener('blur', () => keys.clear());
+      canvas.addEventListener('pointerdown', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        input.mouse.x = (e.clientX - rect.left) * (canvas.width / rect.width);
+        input.mouse.y = (e.clientY - rect.top) * (canvas.height / rect.height);
+        input.mouse.clicked = true;
+      });
+    },
+    // Driving state for this frame: throttle, brake and steering in [-1, 1].
+    drive() {
+      const up = keys.has('ArrowUp') || keys.has('KeyW');
+      const down = keys.has('ArrowDown') || keys.has('KeyS');
+      const left = keys.has('ArrowLeft') || keys.has('KeyA');
+      const right = keys.has('ArrowRight') || keys.has('KeyD');
+      return {
+        throttle: up,
+        brake: down,
+        steer: (left ? -1 : 0) + (right ? 1 : 0),
+      };
+    },
+    // True once for a key pressed since the last frame; call after reading.
+    wasPressed(code) {
+      return pressed.has(code);
+    },
+    endFrame() {
+      pressed.clear();
+      input.mouse.clicked = false;
+    },
+  };
+  return input;
 }
